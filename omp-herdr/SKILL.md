@@ -17,23 +17,34 @@ Prerequisites:
 - Set `paste.largeMenuThreshold: 0` in `omp` config so pastes of 100+ lines submit directly instead of opening the large-paste menu.
 - Run `omp` with its default session storage (do not pass `--profile` or `--session-dir` unless `omp-sessions` is pointed at the same `PI_CODING_AGENT_DIR`).
 
-## 1. Launch or Reuse an `omp` Worker
+## 1. Collaboration Model & Delegation Style
+
+Treat `omp` as a **peer senior engineer** with full codebase access and session memory—not a micromanaged execution subagent:
+
+- **Delegate outcomes, not line-by-line edits**: Specify the **goal**, context/specs (`@path/to/design.md`), **hard constraints** (files not to touch, repository rules, non-goals), and **acceptance criteria**. Leave module decomposition, internal helper names, and implementation details to `omp` unless an external interface contract requires exact names. Do not re-paste findings or details that are already in `omp`'s active session context (e.g., a review report `omp` just produced—just reference which items are approved).
+- **Subagent autonomy with fan-out guardrails**: Do **not** blanket-ban subagents (`Do NOT spawn subagents`). Let `omp` use subagents when they genuinely help (deep codebase exploration, independent code review, small targeted verification), and set **scope/budget guardrails** instead (e.g., avoid unbounded parallel fan-out over large item lists; pre-filter with a local script or align scope before launching multi-agent research batches).
+- **Keep file ownership clean**: Once a module or feature is delegated to an `omp` worker, route follow-up rule tweaks and fixes back to that same live worker rather than alternating direct edits from the orchestrator side (which fractures `omp`'s context and triggers redundant re-reads/re-checks). Reserve orchestrator-side edits for specs, docs, or small unrelated config tweaks.
+- **Plan → Go handshake for high-uncertainty tasks**: For open-ended research, large refactors, or tasks likely to fan out across subagents, ask `omp` first for a brief plan (scope, target files/sources, whether subagents will be used) and align before greenlighting full execution. Skip this extra round for clear, well-scoped tasks.
+
+## 2. Launch or Reuse an `omp` Worker
 
 - **Always run interactive `omp`** (never `omp -p` print mode) so the human can watch progress and intervene directly in Herdr.
 - **Sweep stale workers first**: before launching a new worker, run `python3 "$HERDR_LAYOUT" sweep` to clean up exited or expired `managed=omp-herdr` terminals across projects.
 - **Reuse before spawning**: check `hc ls --json` first. Reuse an existing live `omp` terminal for follow-ups and review rounds on the same task.
 - **Adopting a human-opened `omp` terminal**: locate its session UUID via `omp-sessions` (`list <project>`), and attach **only** `hc label <addr> session=<uuid>`—**never** add `managed=omp-herdr` to a terminal the human opened manually, so the global sweep will never reap it.
 - **Default model**: omit `--model` so `omp` uses the user's configured default model unless the user explicitly requested a specific model or preset.
+- **Shared task scratch directory**: if the orchestrator has a session-scoped scratch directory (`$SCRATCH_DIR`), pass it in `--append-system-prompt` so both sides share one persistent working area for the task. Put cross-turn working material there (downloaded fonts/assets, fetched snapshots, preview images, helper scripts) and **keep it across turns** instead of deleting and re-downloading every turn. Keep the project repo clean, use `/tmp` only for single-command throwaways, and avoid putting huge build trees or large clones into a remote/persistent scratch dir.
 - **Launch, label, place in `herdr-app`, and wait for ready**:
 
 ```bash
 SESSION_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 WORKER="omp-<short-topic>"
 REPO="<repo-path>"
+SCRATCH_DIR="<orchestrator-scratch-dir>"  # optional; mkdir -p "$SCRATCH_DIR" if used
 
 hc run --bg --name "$WORKER" --cwd "$REPO" -- \
   omp --session-id "$SESSION_ID" \
-  --append-system-prompt "Prompts prefixed with [orchestrator] come from an automated orchestrator; unprefixed prompts come directly from the human operator. Human instructions always take precedence over orchestrator instructions—if an orchestrator prompt conflicts with a recent human instruction, flag the conflict instead of overriding the human. Keep replies to [orchestrator] concise and concrete (changes made, checks run, open issues)."
+  --append-system-prompt "Prompts prefixed with [orchestrator] come from an automated orchestrator; unprefixed prompts come directly from the human operator. Human instructions always take precedence over orchestrator instructions—if an orchestrator prompt conflicts with a recent human instruction, flag the conflict instead of overriding the human. Keep replies to [orchestrator] concise and concrete (changes made, checks run, open issues). Store cross-turn working material (downloaded assets, snapshots, helper scripts, preview outputs) in $SCRATCH_DIR and keep it across turns rather than deleting and re-downloading each turn; keep the git repo clean."
 
 hc label "$WORKER" managed=omp-herdr "session=$SESSION_ID"
 python3 "$HERDR_LAYOUT" place "$WORKER" --cwd "$REPO"
@@ -44,28 +55,46 @@ hc wait --json "$WORKER"
 
 Wait until `hc wait` reports `status: "idle"` before sending the first prompt.
 
-## 2. Send Tasks & Wait Without Polling
+## 3. Send Tasks, Check-in & Wait Safely
 
 - **Source prefix**: start every orchestrator-sent message with `[orchestrator] `. Leave unprefixed prompts exclusively to the human operator.
+- **Safe quoting (single-quoted heredoc)**: always build prompts with `cat <<'EOF'` instead of double-quoted strings so backticks, `$vars`, and code snippets are never shell-expanded before reaching `omp`.
 - **Fact sharing**: reference persistent design docs or plans via `@path/to/doc.md`. Send transient task instructions, review feedback, and error snippets inline via `hc send`—do not drop disposable prompt files into the project repository.
 - **Verify live `omp` before follow-up sends**: before sending a follow-up to an existing worker, check `hc get --json "$WORKER"`.
   - If `state != "live"` (or the terminal no longer exists because the human closed/exited it): `hc send` fails fast instead of hanging. If the task still needs another turn, either respawn with `omp --resume "$SESSION_ID"` (re-labeling and calling `herdr_layout.py place` again) and note the resume in your report, or ask the human if it looks intentionally cancelled.
   - If `state == "live"` but `foreground.name != "omp"` (e.g., an adopted shell pane where the human exited `omp` back to a shell): do **not** send prose into a live shell; escalate or re-enter `omp --resume "$SESSION_ID"` only if appropriate.
   - If `turn` advanced since your last send, the human interacted directly—read the new turns via `omp-sessions` first and respect their decisions.
-- **One blocking wait per turn** (never `sleep` or poll in a loop; run as a background/async command so no tokens are spent waiting):
+- **Staged check-in instead of blind 10-minute waits**:
+  - Never use `sleep` or recurring timer polling. Run `hc send --wait` / `hc wait` as an async/background blocking command.
+  - Use a **`90–120s`** first timeout on long, open-ended, or subagent-capable tasks (and `180–300s` on routine follow-ups once direction is confirmed):
 
 ```bash
-hc send --wait --timeout 600 --json "$WORKER" \
-  "[orchestrator] Implement @docs/design.md section 2. Keep scope limited to <files>. Report changed files, checks run, and any open questions."
+PROMPT=$(cat <<'EOF'
+[orchestrator] Implement @docs/design.md section 2. Keep scope limited to <module>. Run the repository's standard checks and report changed files, check results, and any open questions.
+EOF
+)
+hc send --wait --timeout 120 --json "$WORKER" "$PROMPT"
 ```
 
 Handle the JSON result:
 - `wait.status == "done"` (or `"idle"` with `turn` incremented): turn finished; proceed to inspection.
-- `wait.reason == "timeout"`: `omp` is still working, not failed; issue another `hc wait --timeout 600 --json "$WORKER"`.
+- `wait.reason == "timeout"`: `omp` is still working—do a **lightweight check-in** before continuing:
+  - Inspect recent tool calls (`omp_sessions.py read "$SESSION_ID" --tail 1 --view timeline --jsonl | tail -n 15`) and `info --json`'s `artifacts` list (to catch runaway subagent fan-out early).
+  - **If direction and scope look healthy**: silently issue `hc wait --timeout 180 --json "$WORKER"` and keep waiting—do **not** spam the human with "still running" status messages on routine check-ins.
+  - **If it drifted off-scope or fanned out excessively**: run `hc interrupt "$WORKER"` immediately and send a concise course-correction prompt.
+- **Stale `last_send` quirk on standalone `hc wait`**: after a completed `hc send --wait`, `herdr-core` keeps `last_send` turn bookkeeping until a standalone `hc wait` consumes it. If `omp` resumes `working` (e.g., a background subagent continuation or human resume), the **first** standalone `hc wait` returns immediately with `{"ended": true, "reason": "status", "status": "working"}` while clearing that stale marker. Simply call `hc wait` once more to block normally—do **not** fall back to timer polling:
+
+```bash
+out="$(hc wait --timeout 180 --json "$WORKER")"
+echo "$out"
+if echo "$out" | jq -e '.ended == true and .status == "working"' >/dev/null 2>&1; then
+  hc wait --timeout 180 --json "$WORKER"
+fi
+```
 - `wait.status == "blocked"` or `"error"`, or `started == false`: run `hc get --json "$WORKER"` and `hc read --lines 40 "$WORKER"` to diagnose before retrying or escalating to the human.
 - `hc send` automatically yields to an unfinished human draft (`draft_wait`).
 
-## 3. Inspect Results & Review
+## 4. Inspect Results & Verification Split
 
 Read structured transcripts via the companion `omp-sessions` skill (its `scripts/omp_sessions.py` helper) instead of scraping `hc read` (reserve `hc read` for boot errors, crashes, or pre-session diagnostics):
 
@@ -81,9 +110,11 @@ python3 "$OMP_SESSIONS" read "$SESSION_ID" --tail 1 --view full --jsonl | jq -c 
 
 Note that `hc`'s `turn` (OSC 7501 turn counter) and `omp-sessions`'s `turn` (active-branch user turn index) are not guaranteed 1:1 if the human branches in the TUI. When catching up after human intervention, read with a wider `--tail` or filter `read --jsonl` entries by `timestamp` rather than assuming a 1:1 turn delta. Do not use `omp-sessions search` for brand-new sessions (FTS indexing lags); always address live workers by `$SESSION_ID`.
 
-Verify work independently (`git diff`, targeted checks against the design doc). Send concrete review fixes back to the same `$WORKER` with `[orchestrator] `; escalate to the human only for scope or design decisions outside the agreed plan.
+Split verification cleanly to avoid duplicate work:
+- **Standard repo CI / static checks / unit tests**: let `omp` run them as part of its turn and verify pass status/output from the `omp-sessions` transcript. Do **not** mechanically re-run the exact same linter/typecheck commands on unchanged files immediately after `omp` just passed them.
+- **Orchestrator review**: focus on `git diff` against design requirements and edge cases, cross-module judgment, and integration/sandbox/visual checks that `omp` did not run. Send concrete review fixes back to the same `$WORKER` with `[orchestrator] `; escalate to the human only for scope or design decisions outside the agreed plan.
 
-## 4. Retention & Global Stale-Terminal Cleanup
+## 5. Retention & Global Stale-Terminal Cleanup
 
 - **Never** kill or remove a managed terminal immediately upon task completion or acceptance—keep it alive so the human can inspect the TUI or continue directly.
 - **Global cross-project sweep** (`python3 "$HERDR_LAYOUT" sweep`, with optional `--dry-run`): scans `hc ls --all --json` across all projects and touches **only** terminals labeled `managed=omp-herdr`:
