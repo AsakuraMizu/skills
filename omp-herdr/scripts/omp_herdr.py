@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Place managed omp terminals into herdr-app's layout document and reap stale ones."""
+"""Spawn, place, and reap managed interactive omp workers in herdr-core/herdr-app."""
 
 import argparse
 import json
@@ -15,8 +15,16 @@ SEEN_TTL_MS = 4 * 3600 * 1000
 UNSEEN_TTL_MS = 24 * 3600 * 1000
 
 
+class HcError(RuntimeError):
+    pass
+
+
 def run_hc(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["hc", *args], text=True, capture_output=True, check=check)
+    proc = subprocess.run(["hc", *args], text=True, capture_output=True)
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise HcError(f"hc {' '.join(args)} failed (exit {proc.returncode}): {detail}")
+    return proc
 
 
 def rpc(method: str, params: dict) -> dict:
@@ -117,11 +125,11 @@ def update_doc(mutator) -> bool:
     raise RuntimeError("doc.set failed after 5 CAS retries")
 
 
-def cmd_place(args: argparse.Namespace) -> int:
-    info = json.loads(run_hc("get", "--json", args.terminal).stdout)
+def place_terminal(terminal: str, cwd: str | None = None, tab_name: str | None = None) -> dict:
+    info = json.loads(run_hc("get", "--json", terminal).stdout)
     addr = info["address"]
-    tab_name = args.name or info.get("name") or addr
-    raw_cwd = args.cwd or info.get("cwd") or ""
+    resolved_tab = tab_name or info.get("name") or addr
+    raw_cwd = cwd or info.get("cwd") or ""
     repo_cwd = os.path.abspath(os.path.expanduser(raw_cwd)) if raw_cwd else ""
     repo_real = canonical(repo_cwd)
 
@@ -144,7 +152,7 @@ def cmd_place(args: argparse.Namespace) -> int:
         pane_id = "p" + uuid.uuid4().hex
         new_tab = {
             "id": tab_id,
-            "name": tab_name,
+            "name": resolved_tab,
             "root": {
                 "id": tab_id,
                 "type": "row",
@@ -187,7 +195,12 @@ def cmd_place(args: argparse.Namespace) -> int:
         return True
 
     changed = update_doc(mutate)
-    print(json.dumps({"address": addr, "placed": changed, "tab": tab_name, "cwd": repo_cwd}))
+    return {"address": addr, "placed": changed, "tab": resolved_tab, "cwd": repo_cwd}
+
+
+def cmd_place(args: argparse.Namespace) -> int:
+    result = place_terminal(args.terminal, cwd=args.cwd, tab_name=args.name)
+    print(json.dumps(result))
     return 0
 
 
@@ -224,7 +237,7 @@ def cmd_unplace(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_sweep(args: argparse.Namespace) -> int:
+def sweep_workers(dry_run: bool = False) -> list[dict]:
     now = int(time.time() * 1000)
     terminals = json.loads(run_hc("ls", "--all", "--json").stdout).get("terminals", [])
     reaped: list[dict] = []
@@ -242,7 +255,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             continue
 
         if t.get("state") != "live":
-            if not args.dry_run:
+            if not dry_run:
                 run_hc("rm", addr, check=False)
             to_unplace.add(addr)
             reaped.append({"address": addr, "name": name, "cwd": cwd, "reason": "exited"})
@@ -265,25 +278,178 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             reason = "unseen_ttl"
 
         if reason:
-            if not args.dry_run:
+            if not dry_run:
                 run_hc("kill", addr, check=False)
                 time.sleep(0.2)
                 run_hc("rm", addr, check=False)
             to_unplace.add(addr)
             reaped.append({"address": addr, "name": name, "cwd": cwd, "reason": reason})
 
-    if to_unplace and not args.dry_run:
+    if to_unplace and not dry_run:
         remove_from_doc(to_unplace)
 
+    return reaped
+
+
+def cmd_sweep(args: argparse.Namespace) -> int:
+    reaped = sweep_workers(dry_run=args.dry_run)
     for item in reaped:
         prefix = "[dry-run] would reap" if args.dry_run else "reaped"
         print(f"{prefix} {item['address']} ({item['name']}, cwd={item['cwd']}, reason={item['reason']})")
     return 0
 
 
+def cmd_spawn(args: argparse.Namespace) -> int:
+    if args.wait and not args.prompt_stdin:
+        print("error: --wait requires --prompt-stdin", file=sys.stderr)
+        return 2
+    if args.session_id and args.resume:
+        print("error: --session-id and --resume are mutually exclusive", file=sys.stderr)
+        return 2
+
+    repo_cwd = os.path.abspath(os.path.expanduser(args.cwd))
+    if not os.path.isdir(repo_cwd):
+        print(f"error: --cwd does not exist or is not a directory: {repo_cwd}", file=sys.stderr)
+        return 2
+
+    prompt: str | None = None
+    if args.prompt_stdin:
+        prompt = sys.stdin.read()
+        if not prompt.strip():
+            print("error: --prompt-stdin set but stdin was empty", file=sys.stderr)
+            return 2
+
+    reaped: list[dict] = []
+    if not args.no_sweep:
+        reaped = sweep_workers(dry_run=False)
+        for item in reaped:
+            print(
+                f"reaped {item['address']} ({item['name']}, cwd={item['cwd']}, reason={item['reason']})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    is_resume = bool(args.resume)
+    session_id = args.resume if is_resume else (args.session_id or str(uuid.uuid4()))
+    omp_cmd = ["omp", "--resume" if is_resume else "--session-id", session_id]
+    if args.model:
+        omp_cmd.extend(["--model", args.model])
+
+    run_hc("run", "--bg", "--name", args.worker, "--cwd", repo_cwd, "--", *omp_cmd)
+    run_hc("label", args.worker, f"managed={MANAGED_VALUE}", f"session={session_id}")
+    place_info = place_terminal(args.worker, cwd=repo_cwd, tab_name=args.tab_name)
+
+    ready_proc = run_hc(
+        "wait",
+        "--timeout",
+        str(args.ready_timeout),
+        "--json",
+        args.worker,
+        check=False,
+    )
+    try:
+        ready_res = json.loads(ready_proc.stdout) if ready_proc.stdout.strip() else {}
+    except json.JSONDecodeError:
+        ready_res = {"raw_stdout": ready_proc.stdout}
+
+    if (
+        ready_proc.returncode != 0
+        or not ready_res.get("ended")
+        or ready_res.get("status") not in ("idle", "done")
+    ):
+        tail = run_hc("read", "--lines", "30", args.worker, check=False).stdout
+        err_payload = {
+            "error": "worker did not reach ready idle state",
+            "worker": args.worker,
+            "address": place_info["address"],
+            "session_id": session_id,
+            "wait_exit": ready_proc.returncode,
+            "ready": ready_res,
+            "tail": tail,
+        }
+        print(json.dumps(err_payload, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    print(
+        f"spawned worker={args.worker} address={place_info['address']} session={session_id}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    result: dict = {
+        "worker": args.worker,
+        "address": place_info["address"],
+        "session_id": session_id,
+        "cwd": repo_cwd,
+        "placed": place_info["placed"],
+        "reaped": reaped,
+        "ready": ready_res,
+    }
+
+    if prompt is not None:
+        send_args = ["send", "--json"]
+        if args.wait:
+            send_args.extend(["--wait", "--timeout", str(args.timeout)])
+        send_args.extend([args.worker, prompt])
+        send_proc = run_hc(*send_args, check=False)
+        if send_proc.returncode != 0:
+            err_detail = (send_proc.stderr or send_proc.stdout or "").strip()
+            print(
+                f"error: hc send failed (exit {send_proc.returncode}): {err_detail}",
+                file=sys.stderr,
+            )
+            result["send_error"] = err_detail
+            print(json.dumps(result, ensure_ascii=False))
+            return send_proc.returncode
+        try:
+            result["send"] = json.loads(send_proc.stdout)
+        except json.JSONDecodeError:
+            result["send"] = {"raw_stdout": send_proc.stdout}
+
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Manage herdr-app layout and stale omp-herdr workers.")
+    parser = argparse.ArgumentParser(
+        description="Spawn, place, and reap managed omp-herdr workers."
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_spawn = sub.add_parser(
+        "spawn",
+        help="Sweep stale workers, launch/resume omp in hc, place in herdr-app, wait ready, and optionally send stdin verbatim",
+    )
+    p_spawn.add_argument("worker", help="Worker terminal name (e.g. omp-topic)")
+    p_spawn.add_argument("--cwd", required=True, help="Project directory")
+    p_spawn.add_argument("--session-id", help="Explicit UUID for a new omp session")
+    p_spawn.add_argument("--resume", help="Existing omp session UUID to resume")
+    p_spawn.add_argument("--model", help="Optional omp --model override")
+    p_spawn.add_argument("--tab-name", help="Tab label in herdr-app (defaults to worker name)")
+    p_spawn.add_argument("--no-sweep", action="store_true", help="Skip global stale-worker sweep")
+    p_spawn.add_argument(
+        "--ready-timeout",
+        type=int,
+        default=60,
+        help="Seconds to wait for omp boot to become idle (default: 60)",
+    )
+    p_spawn.add_argument(
+        "--prompt-stdin",
+        action="store_true",
+        help="Read initial prompt from stdin and send it verbatim once omp is idle",
+    )
+    p_spawn.add_argument(
+        "--wait",
+        action="store_true",
+        help="With --prompt-stdin, pass --wait to hc send",
+    )
+    p_spawn.add_argument(
+        "--timeout",
+        type=int,
+        default=120,
+        help="With --wait, timeout in seconds for hc send --wait (default: 120)",
+    )
+    p_spawn.set_defaults(func=cmd_spawn)
 
     p_place = sub.add_parser("place", help="Place a live hc terminal into the matching project Space")
     p_place.add_argument("terminal", help="Terminal address or name")
@@ -300,7 +466,11 @@ def main() -> int:
     p_sweep.set_defaults(func=cmd_sweep)
 
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (HcError, RpcError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
